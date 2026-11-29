@@ -18,7 +18,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 export function infactV2DetailsDirectory(): string {
   return (
     process.env.INFACT_V2_DETAILS_DIR ||
-    path.join(process.cwd(), 'outputs', 'infact-v2', 'node-infact-details')
+    path.join(process.cwd(), 'outputs', 'infact-v2-1', 'node-infact-details')
   );
 }
 

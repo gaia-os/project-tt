@@ -25,11 +25,12 @@ Pipeline per technology in `node_details` with a `deployment.trl_band`:
 Usage:
     uv run scripts/infact/analyze_all_nodes.py [--node "Shore refuelling"] [--limit 20] [--refresh]
 
-Outputs (default outputs/infact-v2/): node-infact-results.csv and
+Outputs (default outputs/infact-v2-1/): node-infact-results.csv and
 node-infact-details/<slug>.json, which `render_reports.py` turns into HTML and
 which the dataset seeder ingests from data/extracted/<db>/infact-smr-analysis/.
 Nodes already in the CSV are skipped unless --refresh is passed; per-source
-judgements are reused when model, prompt version and think flag are unchanged.
+judgements are reused when model, prompt version, think flag, context size and
+retrieval configuration are unchanged.
 """
 
 from __future__ import annotations
@@ -51,7 +52,6 @@ from evidence import (
     MIN_TEXT_CHARS,
     Source,
     SourceNote,
-    build_excerpt,
     check_quotes,
     collect_sources,
     fetch_text,
@@ -72,6 +72,13 @@ from followup import (
     title_key,
     url_key,
 )
+from retrieval import (
+    HYBRID_EXCERPT_CHARS,
+    RETRIEVAL_VERSION,
+    EmbeddingRetriever,
+    build_adaptive_excerpt,
+    full_text_char_limit,
+)
 from trl_scoring import (
     DIMENSIONS,
     Constraint,
@@ -83,13 +90,14 @@ from trl_scoring import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "infact-v2"
+DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "infact-v2-1"
 DEFAULT_OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 # DEFAULT_MODEL = os.getenv("INFACT_MODEL", "qwen3.8:27b")
 DEFAULT_MODEL = os.getenv("INFACT_MODEL", "qwen3.8-flash-next:125b-a6b-q4_K_M")
+DEFAULT_EMBED_MODEL = os.getenv("INFACT_EMBED_MODEL", "qwen3-embedding:8b")
 PROMPT_VERSION = "trl-judge-v6"
 LLM_TIMEOUT_SECONDS = 900.0
-NUM_CTX = 16384
+NUM_CTX = 90_000
 
 OUTPUT_FIELDS = [
     "node_label",
@@ -225,6 +233,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--embed-model", default=DEFAULT_EMBED_MODEL)
     parser.add_argument("--think", action="store_true", help="let the model reason before answering (slower)")
     parser.add_argument(
         "--no-followup", action="store_true",
@@ -359,12 +368,22 @@ def judge_source(client: httpx.Client, model: str, prompt: str, think: bool) -> 
     return judgement
 
 
-def load_cache(detail_path: Path, model: str, think: bool) -> tuple[dict[str, dict], dict[str, dict]]:
-    """Per-source judgements and model-proposed follow-up queries of a previous run."""
+def load_cache(detail_path: Path, model: str, embed_model: str, think: bool) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Per-source judgements and model-proposed follow-up queries of a previous compatible run."""
     if not detail_path.exists():
         return {}, {}
     detail = json.loads(detail_path.read_text())
-    if (detail.get("model"), detail.get("prompt_version"), detail.get("think", False)) != (model, PROMPT_VERSION, think):
+    compatible = (
+        detail.get("model") == model
+        and detail.get("embed_model") == embed_model
+        and detail.get("prompt_version") == PROMPT_VERSION
+        and detail.get("think", False) == think
+        and detail.get("num_ctx") == NUM_CTX
+        and detail.get("retrieval_version") == RETRIEVAL_VERSION
+        and detail.get("hybrid_excerpt_chars") == HYBRID_EXCERPT_CHARS
+        and detail.get("full_text_char_limit") == full_text_char_limit(NUM_CTX)
+    )
+    if not compatible:
         return {}, {}
     judgements = {e["url"]: e["judgement"] for e in detail.get("evidence", []) if e.get("url") and e.get("judgement")}
     proposals = {
@@ -383,9 +402,9 @@ class NodeRun:
     """Shared state for judging the sources of one technology."""
 
     def __init__(self, details: dict, designs: list[dict], args: argparse.Namespace, client: httpx.Client,
-                 tavily: Tavily | None, cached: dict[str, dict]) -> None:
+                 tavily: Tavily | None, cached: dict[str, dict], retriever: EmbeddingRetriever) -> None:
         self.details, self.designs, self.args, self.client = details, designs, args, client
-        self.tavily, self.cached = tavily, cached
+        self.tavily, self.cached, self.retriever = tavily, cached, retriever
         self.phrases, self.words = name_terms(details["name"], details.get("aliases") or [])
         self.cache_dir = args.output_dir / "docs" / slug_for(details["name"])
         self.entries: list[dict] = []
@@ -404,7 +423,18 @@ class NodeRun:
     def judge(self, source: Source, origin: str, raw_content: str | None = None, query: str | None = None) -> None:
         text, dl_status = self.text_for(source, raw_content)
         check_quotes(source, text)
-        excerpt = build_excerpt(text, source, self.phrases, self.words) if text else None
+        excerpt, excerpt_method = None, None
+        if text:
+            excerpt, excerpt_method = build_adaptive_excerpt(
+                text,
+                source,
+                self.phrases,
+                self.words,
+                self.details,
+                [d["name"] for d in self.designs],
+                self.retriever,
+                NUM_CTX,
+            )
         judgement = self.cached.get(source.url)
         if judgement is None:
             prompt = build_prompt(self.details, [d["name"] for d in self.designs], source, dl_status, excerpt)
@@ -435,6 +465,7 @@ class NodeRun:
                 "download_status": dl_status,
                 "text_chars": len(text) if text else 0,
                 "excerpt_chars": len(excerpt) if excerpt else 0,
+                "excerpt_method": excerpt_method,
                 "notes": [asdict(n) for n in source.notes],
                 "judgement": judgement,
                 "relevant": judgement["relevant"],
@@ -496,7 +527,7 @@ def run_followup(run: NodeRun, queries: list[dict]) -> int:
 
 def analyse_node(
     details: dict, reactors: dict[str, dict], args: argparse.Namespace, client: httpx.Client,
-    tavily: Tavily | None, detail_path: Path,
+    tavily: Tavily | None, retriever: EmbeddingRetriever, detail_path: Path,
 ) -> dict:
     deployment = details["deployment"]
     claims = {"technology": deployment.get("trl_family"), "application": deployment["trl_band"]}
@@ -507,8 +538,8 @@ def analyse_node(
 
     designs = reactor_context(details, reactors)
     status = design_status([d["status"] for d in designs])
-    cached, proposals = ({}, {}) if args.refresh else load_cache(detail_path, args.model, args.think)
-    run = NodeRun(details, designs, args, client, tavily, cached)
+    cached, proposals = ({}, {}) if args.refresh else load_cache(detail_path, args.model, args.embed_model, args.think)
+    run = NodeRun(details, designs, args, client, tavily, cached, retriever)
 
     print(
         f"    design status: {status.category or 'unknown'}"
@@ -560,6 +591,11 @@ def analyse_node(
         "method": "infact-v2",
         "prompt_version": PROMPT_VERSION,
         "model": args.model,
+        "embed_model": args.embed_model,
+        "num_ctx": NUM_CTX,
+        "retrieval_version": RETRIEVAL_VERSION,
+        "hybrid_excerpt_chars": HYBRID_EXCERPT_CHARS,
+        "full_text_char_limit": full_text_char_limit(NUM_CTX),
         "think": args.think,
         "node_id": details["id"],
         "node_label": details["name"],
@@ -643,9 +679,11 @@ def main() -> None:
             models = [m["name"] for m in client.get("/api/tags").raise_for_status().json()["models"]]
         except httpx.HTTPError as exc:
             raise SystemExit(f"Cannot reach Ollama at {args.ollama_url}: {exc}") from exc
-        if args.model not in models:
-            raise SystemExit(f"Model {args.model!r} not available on {args.ollama_url}: {models}")
+        missing_models = [model for model in (args.model, args.embed_model) if model not in models]
+        if missing_models:
+            raise SystemExit(f"Model(s) {missing_models!r} not available on {args.ollama_url}: {models}")
 
+        retriever = EmbeddingRetriever(client, args.embed_model, args.output_dir / "embedding-cache")
         tavily = None
         if not args.no_followup:
             key = load_tavily_key()
@@ -665,7 +703,7 @@ def main() -> None:
             rel_path = detail_path.relative_to(REPO_ROOT) if detail_path.is_relative_to(REPO_ROOT) else detail_path
             row = {"node_label": label, "detail_path": str(rel_path)}
             try:
-                detail = analyse_node(details, reactors, args, client, tavily, detail_path)
+                detail = analyse_node(details, reactors, args, client, tavily, retriever, detail_path)
             except (httpx.HTTPError, RuntimeError, KeyError, ValueError) as exc:
                 row["status"] = f"error: {exc}"
                 print(f"    error: {exc}")

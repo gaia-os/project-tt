@@ -18,13 +18,17 @@ It talks to a local Ollama model directly; the old InFact `/analyze` service
 uv run scripts/infact/analyze_all_nodes.py --node "Shore refuelling" --node "High-speed electric motor"
 uv run scripts/infact/analyze_all_nodes.py            # all technologies, resumes from the CSV
 uv run scripts/infact/render_reports.py               # HTML next to each JSON
+uv run scripts/infact/compare_infact_versions.py      # compare outputs/infact-v2 with outputs/infact-v2-1
 uv run --with pytest pytest scripts/infact -q         # scoring / evidence unit tests
 ```
 
-Options: `--model` (default `qwen3.8:27b`, env `INFACT_MODEL`), `--ollama-url`
-(default `http://localhost:11434`, env `OLLAMA_URL`; ds3's Ollama is forwarded
-there by the `ds3` ssh config), `--think` (let the model reason first; slower),
-`--output-dir` (default `outputs/infact-v2`), `--refresh`, `--limit`, `--db`.
+Options: `--model` (default `qwen3.8-flash-next:125b-a6b-q4_K_M`, env
+`INFACT_MODEL`), `--embed-model` (default `qwen3-embedding:8b`, env
+`INFACT_EMBED_MODEL`), `--ollama-url` (default `http://localhost:11434`, env
+`OLLAMA_URL`; ds3's Ollama is forwarded there by the `ds3` ssh config),
+`--think` (let the model reason first; slower), `--output-dir` (default
+`outputs/infact-v2-1`), `--refresh`, `--limit`, `--db`. The judgement model runs
+with `num_ctx = 90000`.
 
 Test set used during development: Shore refuelling, High-speed electric motor,
 Metallic thorium fuel (implausible technology claim TRL 9), Reserve shutdown
@@ -38,8 +42,12 @@ system (one design already in operation).
 2. **Download + text**: HTML via the stdlib parser, PDF via `pypdf`; cached in
    `<output-dir>/docs/<slug>/`. Failed downloads are retried on the next run.
    Each deep-research quote is checked against the text (`exact` /
-   `approximate` / `missing`). Long documents are cut to a ~12k-char excerpt
-   around the quotes, the technology name and maturity terms.
+   `approximate` / `missing`). Documents that conservatively fit in the 90k
+   token context (currently up to 234k chars, reserving 12k tokens for prompts
+   and output) are shown to the judge in full. Only oversized documents are
+   reduced to a ~48k-char hybrid excerpt: the existing quote/name/maturity-term
+   lexical score plus cosine similarity from `qwen3-embedding:8b` chunk
+   embeddings. Chunk embeddings are cached in `<output-dir>/embedding-cache/`.
 3. **Per-source judgement** (LLM, JSON schema output), separately for
    technology and application: `constrains`, `at_least` (highest TRL the source
    shows was already achieved), `at_most` (below 9 only for an explicit stated
@@ -47,7 +55,8 @@ system (one design already in operation).
    limitations, rationale. The model is **not shown the claimed TRLs**, is told
    that missing mentions are not evidence, and must **ignore the build /
    licensing status of the reactors**. Judgements are cached per model +
-   prompt version + think flag.
+   embedding model + prompt version + think flag + context size + retrieval
+   configuration.
 4. **Design status** (reactor dataset, `nodes.smr.status`): the most advanced
    status of the designs using the technology enters **once** — so "not built
    yet" repeated in many sources is not counted repeatedly. On paper /
@@ -78,7 +87,9 @@ system (one design already in operation).
    exactly like the original sources (`origin: infact_followup`), then the node
    is re-scored. The JSON keeps the queries and the results before follow-up.
    Tavily `/extract` also recovers the text of deep-research sources whose
-   direct download failed (bot blocking, JavaScript pages).
+   direct download failed (bot blocking, JavaScript pages). Raw Tavily text is
+   kept up to 500k characters so the adaptive retriever, rather than the older
+   60k transport cap, decides how much evidence can be used.
    Key: `$TAVILY_API_KEY`, else `TAVILY_API_KEY` from `$INFACT_TAVILY_ENV`
    (default `~/Documents/smr-info-extraction/.env_local`). Responses are cached
    in `<output-dir>/tavily-cache/`; the run prints the number of new API calls.
@@ -94,3 +105,22 @@ flat `probability` / `interval` / `l_plus` / `l_minus` fields for the primary
 claim, and the top-level `trl_current` is the primary claim, so the files can be
 copied to `data/extracted/<db>/infact-smr-analysis/nodes/node-infact-details/`
 and ingested by `npm run seed <db>` / `npm run seed:infact` unchanged.
+
+## Comparing runs
+
+`compare_infact_versions.py` compares the detail JSON files present in two output
+directories; by default `outputs/infact-v2` is the baseline and
+`outputs/infact-v2-1` the candidate. Only nodes present in both are scored in the
+outcome statistics, so it can be run while the candidate directory is still a
+partial rerun. It writes a self-contained HTML report plus machine-readable
+`comparison.json`, `node-comparison.csv` and `source-comparison.csv` to
+`<candidate-dir>/comparison-vs-<baseline-dir-name>/` unless `--output-dir` is
+given.
+
+The report covers final claim probabilities, TRL estimates, full TRL
+distributions, credible ranges, confidence intervals, flags, excerpt/full-text
+retrieval transitions, source text and excerpt sizes, download statuses,
+relevance flips, per-dimension TRL judgements, source types, evidence weights,
+maturity facts, limitations, rationales, quote verification, added/removed
+sources, follow-up query coverage, and the design-status input. Pass
+`--baseline-dir` and `--candidate-dir` to compare other directories.

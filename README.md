@@ -128,7 +128,7 @@ The platform includes an edit interface for the technology tree, dataset seeding
 - **Five-level color coding**: 0-19.9% dark red, 20-39.9% light red, 40-59.9% yellow, 60-79.9% light green, and 80-100% dark green.
 - **Confidence interval**: a neutral badge shows the lower and upper probability bounds as percentages.
 - **Full reports**: `View InFact analysis` opens the complete HTML assessment in a sandboxed modal, including the evidence rationale and belief-evolution chart.
-- **Hybrid runtime**: a matching InFact v2 JSON/HTML pair under `outputs/infact-v2/node-infact-details/` takes precedence. Technologies without a v2 file fall back to the v1 assessment stored in the dataset database's `infact_analyses` collection.
+- **Hybrid runtime**: a matching InFact v2 JSON/HTML pair under `outputs/infact-v2-1/node-infact-details/` takes precedence. Technologies without a v2 file fall back to the v1 assessment stored in the dataset database's `infact_analyses` collection.
 - **Per-node data**: v2 files are matched by the technology-label filename and validated against the technology id when the file contains one. Technologies without an assessment render without the additional badges.
 
 ## Technology Stack
@@ -390,9 +390,12 @@ The current InFact v2 generator re-judges the deep-research technology and appli
 ```bash
 uv run python -u scripts/infact/analyze_all_nodes.py --db merged
 uv run python -u scripts/infact/render_reports.py
+uv run python -u scripts/infact/compare_infact_versions.py  # optional run comparison
 ```
 
-`analyze_all_nodes.py` writes `outputs/infact-v2/node-infact-results.csv` and per-node JSON assessments under `outputs/infact-v2/node-infact-details/`; `render_reports.py` writes the companion HTML files next to them. At runtime the Next.js API checks that directory first: the filename is the lowercased technology label with spaces and `/` replaced by `-` (other characters such as parentheses and `&` are retained), and the JSON `node_label`/`node_id` must match the requested technology. If no valid v2 file exists, the API falls back to the v1 document in MongoDB. Set `INFACT_V2_DETAILS_DIR` when the directory lives somewhere other than `<app root>/outputs/infact-v2/node-infact-details`. The production Dockerfile copies the JSON/HTML detail files present at image build time; mount the directory into the app container instead if reports need to be updated without rebuilding the image.
+`analyze_all_nodes.py` writes `outputs/infact-v2-1/node-infact-results.csv` and per-node JSON assessments under `outputs/infact-v2-1/node-infact-details/`; `render_reports.py` writes the companion HTML files next to them. At runtime the Next.js API checks that directory first: the filename is the lowercased technology label with spaces and `/` replaced by `-` (other characters such as parentheses and `&` are retained), and the JSON `node_label`/`node_id` must match the requested technology. If no valid v2 file exists, the API falls back to the v1 document in MongoDB. Set `INFACT_V2_DETAILS_DIR` when the directory lives somewhere other than `<app root>/outputs/infact-v2-1/node-infact-details`. The production Dockerfile copies the JSON/HTML detail files present at image build time; mount the directory into the app container instead if reports need to be updated without rebuilding the image.
+
+`compare_infact_versions.py` compares two InFact output directories (by default the legacy `outputs/infact-v2` baseline against `outputs/infact-v2-1`) and writes a self-contained HTML report plus JSON/CSV deltas under `outputs/infact-v2-1/comparison-vs-infact-v2/`. It works with partial reruns by comparing the nodes present in both directories and covers outcome, retrieval, source-judgement, evidence-text, quote-verification, follow-up-source, and query-coverage differences.
 
 The HTML reports load Chart.js from `cdn.jsdelivr.net`; the report API permits that CDN in its content-security policy, so browser access to the CDN is needed for the belief-evolution chart.
 
@@ -412,9 +415,9 @@ For example:
 
 ```bash
 mkdir -p data/extracted/<dataset>/infact-smr-analysis/nodes/node-infact-details
-cp outputs/infact-v2/node-infact-details/*.json outputs/infact-v2/node-infact-details/*.html \
+cp outputs/infact-v2-1/node-infact-details/*.json outputs/infact-v2-1/node-infact-details/*.html \
   data/extracted/<dataset>/infact-smr-analysis/nodes/node-infact-details/
-cp outputs/infact-v2/node-infact-results.csv data/extracted/<dataset>/infact-smr-analysis/   # optional
+cp outputs/infact-v2-1/node-infact-results.csv data/extracted/<dataset>/infact-smr-analysis/   # optional
 npm run seed:infact -- <dataset>
 ```
 

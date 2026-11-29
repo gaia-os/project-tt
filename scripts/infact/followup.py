@@ -35,7 +35,7 @@ from evidence import STOPWORDS, normalise
 TAVILY_URL = "https://api.tavily.com"
 DEFAULT_KEY_FILE = Path.home() / "Documents" / "smr-info-extraction" / ".env_local"
 MAX_RESULTS = 5
-MAX_RAW_CHARS = 60000
+MAX_RAW_CHARS = 500_000
 FOLLOWUP_FLAGS = {"insufficient_evidence", "claim_disputed"}
 MAX_QUERIES_PER_CLAIM = 3
 MAX_NEW_SOURCES_PER_NODE = 12

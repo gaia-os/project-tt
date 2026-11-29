@@ -15,12 +15,12 @@ kg/dump
 # NOTE: data/ IS needed — imported by WorldExplorer.tsx at build time.
 docs
 outputs/*
-!outputs/infact-v2
-outputs/infact-v2/*
-!outputs/infact-v2/node-infact-details
-outputs/infact-v2/node-infact-details/*
-!outputs/infact-v2/node-infact-details/*.json
-!outputs/infact-v2/node-infact-details/*.html
+!outputs/infact-v2-1
+outputs/infact-v2-1/*
+!outputs/infact-v2-1/node-infact-details
+outputs/infact-v2-1/node-infact-details/*
+!outputs/infact-v2-1/node-infact-details/*.json
+!outputs/infact-v2-1/node-infact-details/*.html
 scripts
 tests
 simulations

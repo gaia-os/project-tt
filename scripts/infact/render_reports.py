@@ -5,7 +5,7 @@ InFact v2 files (`"method": "infact-v2"`) get the per-source judgement report
 with the TRL distribution; older InFact API files keep the original template.
 
 Usage:
-    uv run scripts/infact/render_reports.py [--details-dir outputs/infact-v2/node-infact-details]
+    uv run scripts/infact/render_reports.py [--details-dir outputs/infact-v2-1/node-infact-details]
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from trl_scoring import parse_band
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_DETAILS_DIR = REPO_ROOT / "outputs" / "infact-v2" / "node-infact-details"
+DEFAULT_DETAILS_DIR = REPO_ROOT / "outputs" / "infact-v2-1" / "node-infact-details"
 
 V2_TEMPLATE = """
 <!DOCTYPE html>
@@ -162,7 +162,7 @@ V2_TEMPLATE = """
             <p><a href="{{ e.url }}">{{ e.url }}</a></p>
             <p class="meta">
                 download: <span class="{{ 'ok' if e.download_status == 'ok' else 'bad' }}">{{ e.download_status }}</span>
-                {% if e.text_chars %}({{ e.text_chars }} chars, {{ e.excerpt_chars }} shown to the model){% endif %}
+                {% if e.text_chars %}({{ e.text_chars }} chars, {{ e.excerpt_chars }} shown to the model{% if e.excerpt_method %}, {{ e.excerpt_method }}{% endif %}){% endif %}
                 &middot; {{ j.source_type|replace('_', ' ') }}</p>
             <table>
                 <tr><th></th><th>supports</th><th>strength</th><th>weight</th><th>likelihood ratio</th><th>P after</th></tr>

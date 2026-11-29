@@ -31,6 +31,7 @@ MIN_TEXT_CHARS = 300
 CHUNK_CHARS = 900
 EXCERPT_CHARS = 12000
 HEAD_CHARS = 600
+SEMANTIC_SCORE_WEIGHT = 8.0
 MATURITY_TERMS = (
     "prototype", "demonstrat", "tested", "test ", "testing", "qualif", "certif", "licens",
     "commercial", "operat", "deploy", "pilot", "laboratory", "lab-scale", "design", "concept",
@@ -192,15 +193,29 @@ def name_terms(name: str, aliases: list[str]) -> tuple[list[str], list[str]]:
     return phrases, words
 
 
-def build_excerpt(text: str, source: Source, phrases: list[str], words: list[str]) -> str:
-    """Pick the chunks most likely to speak about this technology's maturity."""
-    if len(text) <= EXCERPT_CHARS:
-        return text
+def split_chunks(text: str) -> list[str]:
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
     chunks: list[str] = []
-    for p in paragraphs:
-        for i in range(0, len(p), CHUNK_CHARS):
-            chunks.append(p[i : i + CHUNK_CHARS])
+    for paragraph in paragraphs:
+        for i in range(0, len(paragraph), CHUNK_CHARS):
+            chunks.append(paragraph[i : i + CHUNK_CHARS])
+    return chunks
+
+
+def build_excerpt(
+    text: str,
+    source: Source,
+    phrases: list[str],
+    words: list[str],
+    semantic_scores: list[float] | None = None,
+    excerpt_chars: int = EXCERPT_CHARS,
+) -> str:
+    """Pick the chunks most likely to speak about this technology's maturity."""
+    if len(text) <= excerpt_chars:
+        return text
+    chunks = split_chunks(text)
+    if semantic_scores is not None and len(semantic_scores) != len(chunks):
+        raise ValueError(f"semantic score count {len(semantic_scores)} does not match chunk count {len(chunks)}")
 
     quote_grams = [_ngrams(normalise(n.quote).split()) for n in source.notes if n.quote]
     scored = []
@@ -212,11 +227,13 @@ def build_excerpt(text: str, source: Source, phrases: list[str], words: list[str
         score += sum(4 for p in phrases if p and p in norm)
         score += sum(1 for w in words if w in norm)
         score += 0.5 * sum(1 for t in MATURITY_TERMS if t in norm)
+        if semantic_scores is not None:
+            score += SEMANTIC_SCORE_WEIGHT * min(max(semantic_scores[idx], 0.0), 1.0)
         scored.append((score, idx))
 
     picked, total = set(), 0
     for score, idx in sorted(scored, key=lambda s: (-s[0], s[1])):
-        if score <= 0 or total + len(chunks[idx]) > EXCERPT_CHARS - HEAD_CHARS:
+        if score <= 0 or total + len(chunks[idx]) > excerpt_chars - HEAD_CHARS:
             continue
         picked.add(idx)
         total += len(chunks[idx])

@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from evidence import collect_sources, normalise, quote_match
+from evidence import Source, build_excerpt, collect_sources, normalise, quote_match
 from followup import FORBIDDEN_QUERY, clean_query, flagged_claims, template_queries, url_key
+from retrieval import EmbeddingRetriever, build_adaptive_excerpt
 from trl_scoring import (
     Constraint,
     DesignStatus,
@@ -147,6 +148,105 @@ def test_collect_sources_groups_by_url() -> None:
     assert [s.url for s in sources] == ["u1", "u2", "u3"]
     assert sources[0].title == "T1" and len(sources[0].notes) == 2
     assert sources[2].notes == []
+
+
+def test_semantic_scores_can_select_otherwise_neutral_chunks() -> None:
+    text = "\n\n".join(["a" * 600, "b" * 600, "c" * 600, "d" * 600])
+    source = Source(url="https://example.org")
+    excerpt = build_excerpt(
+        text,
+        source,
+        phrases=["zzzz"],
+        words=[],
+        semantic_scores=[0.0, 0.0, 0.0, 1.0],
+        excerpt_chars=1300,
+    )
+    assert "d" * 100 in excerpt
+    assert "b" * 100 not in excerpt
+
+
+def test_semantic_score_count_must_match_chunks() -> None:
+    text = "\n\n".join(["a" * 600, "b" * 600, "c" * 600])
+    with pytest.raises(ValueError, match="semantic score count"):
+        build_excerpt(text, Source(url="u"), [], [], semantic_scores=[1.0], excerpt_chars=1300)
+
+
+def test_adaptive_excerpt_uses_full_text_when_it_fits() -> None:
+    class ExplodingRetriever:
+        def semantic_scores(self, *_args) -> list[float]:
+            raise AssertionError("embedding retrieval should not run for full-text documents")
+
+    text = "short but complete source text"
+    excerpt, method = build_adaptive_excerpt(
+        text,
+        Source(url="u"),
+        [],
+        [],
+        {"name": "Example technology"},
+        ["Example reactor"],
+        ExplodingRetriever(),
+        num_ctx=90_000,
+    )
+    assert method == "full"
+    assert excerpt == text
+
+
+def test_adaptive_excerpt_uses_hybrid_scores_for_oversized_text() -> None:
+    class FakeRetriever:
+        def __init__(self) -> None:
+            self.queries = None
+
+        def semantic_scores(self, _text, chunks, queries) -> list[float]:
+            self.queries = queries
+            return [0.0] * (len(chunks) - 1) + [1.0]
+
+    retriever = FakeRetriever()
+    text = "\n\n".join(["a" * 600, "b" * 600, "c" * 600, "d" * 600])
+    excerpt, method = build_adaptive_excerpt(
+        text,
+        Source(url="u"),
+        ["zzzz"],
+        [],
+        {"name": "Example technology"},
+        ["Example reactor"],
+        retriever,
+        num_ctx=12_001,
+        excerpt_chars=1300,
+    )
+    assert method == "hybrid"
+    assert "d" * 100 in excerpt
+    assert len(retriever.queries) == 3
+    assert "TRL" not in " ".join(retriever.queries)
+
+
+class FakeEmbedResponse:
+    def __init__(self, inputs: list[str]) -> None:
+        self.inputs = inputs
+
+    def raise_for_status(self) -> None:
+        pass
+
+    def json(self) -> dict:
+        return {"embeddings": [[1.0, 0.0] for _ in self.inputs]}
+
+
+class FakeEmbedClient:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def post(self, _url: str, json: dict) -> FakeEmbedResponse:
+        self.calls += 1
+        return FakeEmbedResponse(json["input"])
+
+
+def test_document_embeddings_are_cached(tmp_path) -> None:
+    client = FakeEmbedClient()
+    retriever = EmbeddingRetriever(client, "embedding-model", tmp_path)
+    first = retriever.document_embeddings("alpha\n\nbeta", ["alpha", "beta"])
+    second = retriever.document_embeddings("alpha\n\nbeta", ["alpha", "beta"])
+    assert client.calls == 1
+    assert first.shape == (2, 2)
+    assert second.shape == (2, 2)
 
 
 def test_quote_match_handles_unicode_hyphens() -> None:
