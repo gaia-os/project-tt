@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -92,7 +93,7 @@ class EmbeddingRetriever:
 
         embeddings = self.embed_texts(chunks)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_suffix(".tmp")
+        tmp_path = cache_path.with_name(f"{cache_path.stem}.{uuid.uuid4().hex}.tmp")
         with tmp_path.open("wb") as f:
             np.savez_compressed(f, embeddings=embeddings.astype(np.float16))
         tmp_path.replace(cache_path)

@@ -22,13 +22,34 @@ uv run scripts/infact/compare_infact_versions.py      # compare outputs/infact-v
 uv run --with pytest pytest scripts/infact -q         # scoring / evidence unit tests
 ```
 
-Options: `--model` (default `qwen3.8-flash-next:125b-a6b-q4_K_M`, env
-`INFACT_MODEL`), `--embed-model` (default `qwen3-embedding:8b`, env
-`INFACT_EMBED_MODEL`), `--ollama-url` (default `http://localhost:11434`, env
-`OLLAMA_URL`; ds3's Ollama is forwarded there by the `ds3` ssh config),
-`--think` (let the model reason first; slower), `--output-dir` (default
-`outputs/infact-v2-1`), `--refresh`, `--limit`, `--db`. The judgement model runs
-with `num_ctx = 90000`.
+Configuration defaults are read from `scripts/infact/.env`; variables already
+set in the process environment take precedence over that file. A typical multi-endpoint configuration is:
+
+```dotenv
+OLLAMA_HOSTS=localhost,localhost
+OLLAMA_PORTS=11434,11435
+OLLAMA_MODELS=qwen3.8-flash-next:125b-a6b-q4_K_M
+OLLAMA_EMBEDDING_MODEL=qwen3-embedding:8b
+OUTPUT_DIR=outputs/infact-v2-1
+```
+
+`OLLAMA_MODEL` is accepted as a synonym for `OLLAMA_MODELS`; either one model
+is reused for every endpoint, or a comma-separated model list can be aligned
+with the endpoints. One host may be combined with several ports (and vice
+versa); otherwise host/port counts must match. Relative `OUTPUT_DIR` values are
+resolved from the repository root. `OLLAMA_URL`, `INFACT_MODEL` and
+`INFACT_EMBED_MODEL` remain backward-compatible single-endpoint fallbacks. CLI
+`--ollama-url`, `--model`, `--embed-model` and `--output-dir` override the env
+configuration. Other options: `--think` (let the model reason first; slower),
+`--refresh`, `--limit`, `--db`. The judgement model runs with
+`num_ctx = 90000`.
+
+Each configured endpoint gets one worker. Workers draw whole nodes dynamically
+from a shared queue, so two ports can analyse two nodes concurrently; CSV row
+updates are serialised in the main process. Every endpoint must expose both the
+judge model and the embedding model assigned to it. Keeping the same judge
+model on every endpoint is strongly recommended: per-source cache reuse and
+cross-node comparability depend on the model identity.
 
 Test set used during development: Shore refuelling, High-speed electric motor,
 Metallic thorium fuel (implausible technology claim TRL 9), Reserve shutdown

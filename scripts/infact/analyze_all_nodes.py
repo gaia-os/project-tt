@@ -39,9 +39,13 @@ import argparse
 import csv
 import json
 import os
+import queue
 import sys
-from dataclasses import asdict
+import threading
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -89,15 +93,25 @@ from trl_scoring import (
     score,
 )
 
+load_dotenv(Path(__file__).resolve().with_name(".env"), override=False)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "infact-v2-1"
-DEFAULT_OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-# DEFAULT_MODEL = os.getenv("INFACT_MODEL", "qwen3.8:27b")
-DEFAULT_MODEL = os.getenv("INFACT_MODEL", "qwen3.8-flash-next:125b-a6b-q4_K_M")
-DEFAULT_EMBED_MODEL = os.getenv("INFACT_EMBED_MODEL", "qwen3-embedding:8b")
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_MODEL = "qwen3.8-flash-next:125b-a6b-q4_K_M"
+DEFAULT_EMBED_MODEL = "qwen3-embedding:8b"
 PROMPT_VERSION = "trl-judge-v6"
 LLM_TIMEOUT_SECONDS = 900.0
 NUM_CTX = 90_000
+PRINT_LOCK = threading.Lock()
+LOG_CONTEXT = threading.local()
+
+
+def log(message: str = "") -> None:
+    with PRINT_LOCK:
+        prefix = getattr(LOG_CONTEXT, "prefix", "")
+        print(f"{prefix}{message}" if prefix else message, flush=True)
+
 
 OUTPUT_FIELDS = [
     "node_label",
@@ -224,16 +238,92 @@ JUDGEMENT_SCHEMA = {
 }
 
 
+@dataclass(frozen=True)
+class OllamaEndpoint:
+    url: str
+    model: str
+    embed_model: str
+
+
+def split_csv(value: str | None) -> list[str]:
+    return [item.strip() for item in (value or "").split(",") if item.strip()]
+
+
+def repeat_or_validate(values: list[str], count: int, name: str) -> list[str]:
+    if len(values) == count:
+        return values
+    if len(values) == 1 and count > 1:
+        return values * count
+    raise ValueError(f"{name} has {len(values)} value(s), but {count} endpoint(s) were configured")
+
+
+def first_env(environ: Mapping[str, str], *names: str) -> str | None:
+    for name in names:
+        if environ.get(name):
+            return environ[name]
+    return None
+
+
+def ollama_url(host: str, port: str) -> str:
+    host = host.strip().rstrip("/")
+    port = str(port).strip()
+    if not host:
+        raise ValueError("empty Ollama host")
+    if host.startswith(("http://", "https://")):
+        parsed = urlsplit(host)
+        if parsed.port or not port:
+            return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", ""))
+        return urlunsplit((parsed.scheme, f"{parsed.netloc}:{port}", parsed.path.rstrip("/"), "", ""))
+    if port:
+        return f"http://{host}:{port}"
+    return f"http://{host}"
+
+
+def configured_ollama_endpoints(
+    cli_url: str | None,
+    cli_model: str | None,
+    cli_embed_model: str | None,
+    environ: Mapping[str, str],
+) -> list[OllamaEndpoint]:
+    if cli_url:
+        hosts, ports = [cli_url], [""]
+    elif environ.get("OLLAMA_HOSTS") or environ.get("OLLAMA_PORTS"):
+        hosts = split_csv(environ.get("OLLAMA_HOSTS")) or ["localhost"]
+        ports = split_csv(environ.get("OLLAMA_PORTS")) or ["11434"]
+        count = max(len(hosts), len(ports))
+        hosts = repeat_or_validate(hosts, count, "OLLAMA_HOSTS")
+        ports = repeat_or_validate(ports, count, "OLLAMA_PORTS")
+    else:
+        hosts, ports = [environ.get("OLLAMA_URL", DEFAULT_OLLAMA_URL)], [""]
+
+    model_value = cli_model or first_env(environ, "OLLAMA_MODEL", "OLLAMA_MODELS", "INFACT_MODEL") or DEFAULT_MODEL
+    models = repeat_or_validate(split_csv(model_value) or [DEFAULT_MODEL], len(hosts), "OLLAMA_MODEL(S)")
+    embed_model = cli_embed_model or first_env(environ, "OLLAMA_EMBEDDING_MODEL", "INFACT_EMBED_MODEL") or DEFAULT_EMBED_MODEL
+    return [
+        OllamaEndpoint(ollama_url(host, port), model, embed_model)
+        for host, port, model in zip(hosts, ports, models)
+    ]
+
+
+def resolve_output_dir(value: str | Path | None) -> Path:
+    path = Path(value).expanduser() if value else DEFAULT_OUTPUT_DIR
+    return path if path.is_absolute() else REPO_ROOT / path
+
+
+def configured_output_dir(cli_value: Path | None, environ: Mapping[str, str]) -> Path:
+    return resolve_output_dir(cli_value or environ.get("OUTPUT_DIR"))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--node", action="append", help="only analyse this node label (repeatable)")
     parser.add_argument("--limit", type=int, default=None, help="only process the first N qualifying nodes")
     parser.add_argument("--refresh", action="store_true", help="re-run nodes, downloads and LLM judgements")
     parser.add_argument("--db", default="merged")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
-    parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--embed-model", default=DEFAULT_EMBED_MODEL)
+    parser.add_argument("--output-dir", type=Path, default=None, help="output directory (default: OUTPUT_DIR env or outputs/infact-v2-1)")
+    parser.add_argument("--ollama-url", default=None, help="use one explicit Ollama URL instead of OLLAMA_HOSTS/PORTS")
+    parser.add_argument("--model", default=None, help="judge model, or comma-separated per-endpoint models")
+    parser.add_argument("--embed-model", default=None, help="embedding model (default: OLLAMA_EMBEDDING_MODEL env)")
     parser.add_argument("--think", action="store_true", help="let the model reason before answering (slower)")
     parser.add_argument(
         "--no-followup", action="store_true",
@@ -440,7 +530,7 @@ class NodeRun:
             prompt = build_prompt(self.details, [d["name"] for d in self.designs], source, dl_status, excerpt)
             judgement = judge_source(self.client, self.args.model, prompt, self.args.think)
         t, a = judgement["technology"], judgement["application"]
-        print(
+        log(
             f"    [{len(self.entries) + 1}{'*' if origin != 'deep_research' else ''}] {domain_of(source.url)}: {dl_status}; "
             f"tech {t['trl_low']}-{t['trl_high']} {t['strength'] if t['constrains'] else '-'}; "
             f"app {a['trl_low']}-{a['trl_high']} {a['strength'] if a['constrains'] else '-'}"
@@ -492,7 +582,7 @@ def plan_followup(run: NodeRun, results: dict[str, dict], proposals: dict[str, d
         if query:
             planned.append({"claim": dim, "origin": "model", "query": query, "question": proposal.get("question")})
         else:
-            print(f"    model-proposed query rejected (not neutral): {proposal['query']!r}")
+            log(f"    model-proposed query rejected (not neutral): {proposal['query']!r}")
         queries += planned[:MAX_QUERIES_PER_CLAIM]
     return queries
 
@@ -541,7 +631,7 @@ def analyse_node(
     cached, proposals = ({}, {}) if args.refresh else load_cache(detail_path, args.model, args.embed_model, args.think)
     run = NodeRun(details, designs, args, client, tavily, cached, retriever)
 
-    print(
+    log(
         f"    design status: {status.category or 'unknown'}"
         f"{f' ({status.unknown_designs} design(s) unknown)' if status.unknown_designs else ''}"
         f" <- {', '.join(f'{d['name']}: {d['status'] or '?'}' for d in designs) or 'no designs'}"
@@ -554,7 +644,7 @@ def analyse_node(
     if tavily is not None:
         queries = plan_followup(run, scored["results"], proposals)
         if queries:
-            print(f"    follow-up: {len(queries)} queries for {', '.join(flagged_claims(scored['results']))}")
+            log(f"    follow-up: {len(queries)} queries for {', '.join(flagged_claims(scored['results']))}")
             added = run_followup(run, queries)
             followup = {
                 "flagged": flagged_claims(scored["results"]),
@@ -664,8 +754,103 @@ def describe(dim: str, claim: str | None, r: dict) -> str:
     return f"    {dim:<11} {p}median TRL {r['trl_estimate']} (80%: {low}-{high})  flags={r['flags'] or '-'}"
 
 
+
+def validate_endpoint(endpoint: OllamaEndpoint) -> None:
+    try:
+        with httpx.Client(base_url=endpoint.url, timeout=30.0) as client:
+            models = [m["name"] for m in client.get("/api/tags").raise_for_status().json()["models"]]
+    except httpx.HTTPError as exc:
+        raise SystemExit(f"Cannot reach Ollama at {endpoint.url}: {exc}") from exc
+    missing = [model for model in (endpoint.model, endpoint.embed_model) if model not in models]
+    if missing:
+        raise SystemExit(f"Model(s) {missing!r} not available on {endpoint.url}: {models}")
+
+
+def worker_args(args: argparse.Namespace, endpoint: OllamaEndpoint) -> argparse.Namespace:
+    copied = argparse.Namespace(**vars(args))
+    copied.model = endpoint.model
+    copied.embed_model = endpoint.embed_model
+    copied.ollama_url = endpoint.url
+    return copied
+
+
+def process_node_task(
+    task: tuple[int, int, dict, Path],
+    args: argparse.Namespace,
+    reactors: dict[str, dict],
+    endpoint_index: int,
+    endpoint: OllamaEndpoint,
+    client: httpx.Client,
+    tavily: Tavily | None,
+    retriever: EmbeddingRetriever,
+) -> tuple[str, dict]:
+    index, total, details, detail_path = task
+    label = details["name"]
+    dep = details["deployment"]
+    short_label = label if len(label) <= 28 else f"{label[:25]}..."
+    LOG_CONTEXT.prefix = f"[w{endpoint_index + 1}:{short_label}] "
+    log(
+        f"[{index}/{total}] {label} (worker {endpoint_index + 1}, {endpoint.url}; "
+        f"claimed technology TRL {dep.get('trl_family')}, application TRL {dep['trl_band']})"
+    )
+    rel_path = detail_path.relative_to(REPO_ROOT) if detail_path.is_relative_to(REPO_ROOT) else detail_path
+    row = {"node_label": label, "detail_path": str(rel_path)}
+    try:
+        detail = analyse_node(details, reactors, args, client, tavily, retriever, detail_path)
+    except (httpx.HTTPError, RuntimeError, KeyError, ValueError) as exc:
+        row["status"] = f"error: {exc}"
+        log(f"    error: {exc}")
+    except Exception as exc:
+        row["status"] = f"error: {type(exc).__name__}: {exc}"
+        log(f"    error: {type(exc).__name__}: {exc}")
+    else:
+        detail_path.parent.mkdir(parents=True, exist_ok=True)
+        detail_path.write_text(json.dumps(detail, indent=2, ensure_ascii=False))
+        row.update(summary_row(detail))
+        for dim in DIMENSIONS:
+            log(describe(dim, detail["claims"][dim], detail["results"][dim]))
+    return label, row
+
+
+def endpoint_worker(
+    endpoint_index: int,
+    endpoint: OllamaEndpoint,
+    args: argparse.Namespace,
+    reactors: dict[str, dict],
+    tasks: queue.Queue,
+    results: queue.Queue,
+    tavily_key: str | None,
+    worker_stats: list[dict],
+) -> None:
+    local_args = worker_args(args, endpoint)
+    tavily = Tavily(tavily_key, args.output_dir / "tavily-cache", logger=log) if tavily_key and not args.no_followup else None
+    try:
+        with httpx.Client(base_url=endpoint.url, timeout=httpx.Timeout(LLM_TIMEOUT_SECONDS)) as client:
+            retriever = EmbeddingRetriever(client, endpoint.embed_model, args.output_dir / "embedding-cache")
+            while True:
+                task = tasks.get()
+                try:
+                    if task is None:
+                        return
+                    results.put(("node", process_node_task(task, local_args, reactors, endpoint_index, endpoint, client, tavily, retriever)))
+                finally:
+                    tasks.task_done()
+    except Exception as exc:
+        results.put(("fatal", f"worker {endpoint_index + 1} at {endpoint.url} failed: {type(exc).__name__}: {exc}"))
+    finally:
+        if tavily is not None:
+            worker_stats[endpoint_index] = {"calls": tavily.calls, "failures": tavily.failures}
+            tavily.close()
+
+
 def main() -> None:
     args = parse_args()
+    args.output_dir = configured_output_dir(args.output_dir, os.environ)
+    try:
+        endpoints = configured_ollama_endpoints(args.ollama_url, args.model, args.embed_model, os.environ)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid Ollama configuration: {exc}") from exc
+
     technologies, reactors = load_data(args.db, args.node)
     if args.limit:
         technologies = technologies[: args.limit]
@@ -674,51 +859,62 @@ def main() -> None:
     details_dir = args.output_dir / "node-infact-details"
     rows = {} if args.refresh else load_existing_rows(csv_path)
 
-    with httpx.Client(base_url=args.ollama_url, timeout=httpx.Timeout(LLM_TIMEOUT_SECONDS)) as client:
-        try:
-            models = [m["name"] for m in client.get("/api/tags").raise_for_status().json()["models"]]
-        except httpx.HTTPError as exc:
-            raise SystemExit(f"Cannot reach Ollama at {args.ollama_url}: {exc}") from exc
-        missing_models = [model for model in (args.model, args.embed_model) if model not in models]
-        if missing_models:
-            raise SystemExit(f"Model(s) {missing_models!r} not available on {args.ollama_url}: {models}")
+    pending = []
+    for index, details in enumerate(technologies, 1):
+        label = details["name"]
+        if not args.node and rows.get(label, {}).get("status") == "ok":
+            print(f"[{index}/{len(technologies)}] {label}: skipping (already done)")
+            continue
+        pending.append((index, len(technologies), details, details_dir / f"{slug_for(label)}.json"))
 
-        retriever = EmbeddingRetriever(client, args.embed_model, args.output_dir / "embedding-cache")
-        tavily = None
-        if not args.no_followup:
-            key = load_tavily_key()
-            if key:
-                tavily = Tavily(key, args.output_dir / "tavily-cache")
-            else:
-                print("! no TAVILY_API_KEY found: follow-up search and download recovery disabled")
+    for endpoint in endpoints:
+        validate_endpoint(endpoint)
+    print(f"Using {len(endpoints)} Ollama endpoint(s): " + ", ".join(f"{e.url} ({e.model})" for e in endpoints))
+    print(f"Output directory: {args.output_dir}; {len(pending)} node(s) to analyse, {len(technologies) - len(pending)} skipped")
 
-        for i, details in enumerate(technologies, 1):
-            label = details["name"]
-            if not args.node and rows.get(label, {}).get("status") == "ok":
-                print(f"[{i}/{len(technologies)}] {label}: skipping (already done)")
-                continue
-            dep = details["deployment"]
-            print(f"[{i}/{len(technologies)}] {label} (claimed technology TRL {dep.get('trl_family')}, application TRL {dep['trl_band']})")
-            detail_path = details_dir / f"{slug_for(label)}.json"
-            rel_path = detail_path.relative_to(REPO_ROOT) if detail_path.is_relative_to(REPO_ROOT) else detail_path
-            row = {"node_label": label, "detail_path": str(rel_path)}
-            try:
-                detail = analyse_node(details, reactors, args, client, tavily, retriever, detail_path)
-            except (httpx.HTTPError, RuntimeError, KeyError, ValueError) as exc:
-                row["status"] = f"error: {exc}"
-                print(f"    error: {exc}")
-            else:
-                detail_path.parent.mkdir(parents=True, exist_ok=True)
-                detail_path.write_text(json.dumps(detail, indent=2, ensure_ascii=False))
-                row.update(summary_row(detail))
-                for dim in DIMENSIONS:
-                    print(describe(dim, detail["claims"][dim], detail["results"][dim]))
+    tavily_key = None
+    if not args.no_followup:
+        tavily_key = load_tavily_key()
+        if not tavily_key:
+            print("! no TAVILY_API_KEY found: follow-up search and download recovery disabled")
+
+    if pending:
+        tasks: queue.Queue = queue.Queue()
+        results: queue.Queue = queue.Queue()
+        for task in pending:
+            tasks.put(task)
+        for _ in endpoints:
+            tasks.put(None)
+
+        worker_stats = [{} for _ in endpoints]
+        threads = [
+            threading.Thread(
+                target=endpoint_worker,
+                args=(index, endpoint, args, reactors, tasks, results, tavily_key, worker_stats),
+                name=f"ollama-worker-{index + 1}",
+                daemon=True,
+            )
+            for index, endpoint in enumerate(endpoints)
+        ]
+        for thread in threads:
+            thread.start()
+
+        completed = 0
+        while completed < len(pending):
+            kind, payload = results.get()
+            if kind == "fatal":
+                raise SystemExit(payload)
+            label, row = payload
             rows[label] = row
             save_rows(csv_path, rows)
+            completed += 1
 
-        if tavily is not None:
-            print(f"\nTavily: {tavily.calls} new API calls (rest cached), {tavily.failures} failed")
-            tavily.close()
+        for thread in threads:
+            thread.join()
+        calls = sum(stats.get("calls", 0) for stats in worker_stats)
+        failures = sum(stats.get("failures", 0) for stats in worker_stats)
+        if tavily_key:
+            print(f"\nTavily: {calls} new API calls (rest cached), {failures} failed")
 
     print(f"\nresults written to {csv_path}")
 

@@ -26,6 +26,8 @@ import math
 import os
 import re
 import time
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -58,9 +60,10 @@ def load_tavily_key() -> str | None:
 class Tavily:
     """Minimal cached Tavily client (search + extract)."""
 
-    def __init__(self, api_key: str, cache_dir: Path, timeout: float = 60.0) -> None:
+    def __init__(self, api_key: str, cache_dir: Path, timeout: float = 60.0, logger: Callable[[str], None] | None = None) -> None:
         self.api_key = api_key
         self.cache_dir = cache_dir
+        self.logger = logger or print
         self.client = httpx.Client(base_url=TAVILY_URL, timeout=timeout)
         self.calls = 0
         self.failures = 0
@@ -75,12 +78,14 @@ class Tavily:
             response.raise_for_status()
         except httpx.HTTPError as exc:
             self.failures += 1
-            print(f"    ! Tavily {endpoint} failed ({type(exc).__name__}); continuing without it")
+            self.logger(f"    ! Tavily {endpoint} failed ({type(exc).__name__}); continuing without it")
             return None  # not cached: transient failures are retried next run
         self.calls += 1
         data = response.json()
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps({"params": params, "response": data}, ensure_ascii=False))
+        tmp_file = cache_file.with_name(f"{cache_file.stem}.{uuid.uuid4().hex}.tmp")
+        tmp_file.write_text(json.dumps({"params": params, "response": data}, ensure_ascii=False))
+        tmp_file.replace(cache_file)
         time.sleep(0.15)
         return {"params": params, "response": data}
 
