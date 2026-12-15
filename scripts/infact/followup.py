@@ -1,4 +1,4 @@
-"""Gap-driven follow-up search for InFact v2 (Tavily).
+"""Gap-driven follow-up search for InFact v2 (AgentSearch).
 
 After the first scoring pass, claims that are flagged (insufficient evidence,
 disputed) get one bounded search round:
@@ -12,10 +12,10 @@ Queries never contain the claimed TRL or the word "TRL", so the search cannot
 be steered towards confirming the claim. Results already used by deep research
 are skipped; new pages are judged exactly like the original sources.
 
-Tavily is also used to recover the text of sources whose direct download
-failed (`/extract`). The API key is read from $TAVILY_API_KEY or from the
-dotenv file in $INFACT_TAVILY_ENV (default ~/Documents/smr-info-extraction/.env_local);
-it is never written anywhere. Every Tavily response is cached on disk.
+AgentSearch is also used to recover the text of sources whose direct download
+failed (`/read`). The service URL is read from $AGENT_SEARCH_URL (default
+http://127.0.0.1:3939); if the deployment requires authentication,
+$AGENT_SEARCH_TOKEN is sent as a bearer token. Responses are cached on disk.
 """
 
 from __future__ import annotations
@@ -34,8 +34,7 @@ from urllib.parse import urlparse
 import httpx
 from evidence import STOPWORDS, normalise
 
-TAVILY_URL = "https://api.tavily.com"
-DEFAULT_KEY_FILE = Path.home() / "Documents" / "smr-info-extraction" / ".env_local"
+DEFAULT_AGENT_SEARCH_URL = "http://127.0.0.1:3939"
 MAX_RESULTS = 5
 MAX_RAW_CHARS = 500_000
 FOLLOWUP_FLAGS = {"insufficient_evidence", "claim_disputed"}
@@ -44,74 +43,91 @@ MAX_NEW_SOURCES_PER_NODE = 12
 FORBIDDEN_QUERY = re.compile(r"\btrl\b|readiness level|\b[1-9]\s*-\s*[1-9]\b", re.IGNORECASE)
 
 
-def load_tavily_key() -> str | None:
-    if os.environ.get("TAVILY_API_KEY"):
-        return os.environ["TAVILY_API_KEY"]
-    path = Path(os.environ.get("INFACT_TAVILY_ENV", DEFAULT_KEY_FILE)).expanduser()
-    if not path.exists():
+def load_agent_search_config() -> tuple[str, str | None] | None:
+    base_url = os.environ.get("AGENT_SEARCH_URL", DEFAULT_AGENT_SEARCH_URL).strip()
+    if not base_url:
         return None
-    for line in path.read_text().splitlines():
-        key, _, value = line.strip().partition("=")
-        if key.removeprefix("export ").strip() == "TAVILY_API_KEY":
-            return value.strip().strip("'\"") or None
-    return None
+    if "://" not in base_url:
+        base_url = f"http://{base_url}"
+    token = os.environ.get("AGENT_SEARCH_TOKEN") or os.environ.get("AGENTSEARCH_TOKEN") or None
+    return base_url.rstrip("/"), token
 
 
-class Tavily:
-    """Minimal cached Tavily client (search + extract)."""
+class AgentSearch:
+    """Minimal cached AgentSearch client (search + read)."""
 
-    def __init__(self, api_key: str, cache_dir: Path, timeout: float = 60.0, logger: Callable[[str], None] | None = None) -> None:
-        self.api_key = api_key
+    def __init__(
+        self,
+        base_url: str,
+        cache_dir: Path,
+        token: str | None = None,
+        timeout: float = 180.0,
+        logger: Callable[[str], None] | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
         self.cache_dir = cache_dir
         self.logger = logger or print
-        self.client = httpx.Client(base_url=TAVILY_URL, timeout=timeout)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self.client = httpx.Client(base_url=self.base_url, headers=headers, timeout=timeout, transport=transport)
         self.calls = 0
         self.failures = 0
 
-    def _cached_post(self, endpoint: str, params: dict) -> dict | None:
-        key = hashlib.sha256(json.dumps({"endpoint": endpoint, **params}, sort_keys=True).encode()).hexdigest()
+    def _cached_get(self, endpoint: str, params: dict) -> dict | None:
+        key_payload = {"endpoint": endpoint, "base_url": self.base_url, **params}
+        key = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode()).hexdigest()
         cache_file = self.cache_dir / f"{key}.json"
         if cache_file.exists():
             return json.loads(cache_file.read_text())
         try:
-            response = self.client.post(f"/{endpoint}", json={**params, "api_key": self.api_key})
+            response = self.client.get(f"/{endpoint}", params=params)
             response.raise_for_status()
-        except httpx.HTTPError as exc:
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError(f"expected object response, got {type(data).__name__}")
+        except (httpx.HTTPError, ValueError) as exc:
             self.failures += 1
-            self.logger(f"    ! Tavily {endpoint} failed ({type(exc).__name__}); continuing without it")
+            self.logger(f"    ! AgentSearch {endpoint} failed ({type(exc).__name__}); continuing without it")
             return None  # not cached: transient failures are retried next run
         self.calls += 1
-        data = response.json()
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp_file = cache_file.with_name(f"{cache_file.stem}.{uuid.uuid4().hex}.tmp")
-        tmp_file.write_text(json.dumps({"params": params, "response": data}, ensure_ascii=False))
-        tmp_file.replace(cache_file)
+        meta = data.get("meta", {}) if isinstance(data, dict) else {}
+        transient_empty_search = (
+            endpoint == "search"
+            and not data.get("results")
+            and meta.get("upstream_status") in {"degraded", "error"}
+        )
+        failed_read = endpoint == "read" and not data.get("success")
+        if not transient_empty_search and not failed_read:
+            tmp_file = cache_file.with_name(f"{cache_file.stem}.{uuid.uuid4().hex}.tmp")
+            tmp_file.write_text(json.dumps({"params": params, "response": data}, ensure_ascii=False))
+            tmp_file.replace(cache_file)
         time.sleep(0.15)
         return {"params": params, "response": data}
 
     def search(self, query: str) -> list[dict]:
-        params = {"query": query, "max_results": MAX_RESULTS, "include_raw_content": True, "topic": "general"}
-        cached = self._cached_post("search", params)
+        params = {"q": query, "count": MAX_RESULTS, "fetch": "false"}
+        cached = self._cached_get("search", params)
         if not cached:
             return []
         return [
             {
                 "url": r.get("url", ""),
                 "title": r.get("title") or r.get("url", ""),
-                "content": r.get("content") or "",
-                "raw_content": (r.get("raw_content") or "")[:MAX_RAW_CHARS],
+                "content": r.get("snippet") or "",
+                "raw_content": (r.get("content") or "")[:MAX_RAW_CHARS],
             }
             for r in cached["response"].get("results", [])
             if r.get("url")
         ]
 
     def extract(self, url: str) -> str | None:
-        cached = self._cached_post("extract", {"urls": [url]})
+        cached = self._cached_get("read", {"url": url, "max_chars": MAX_RAW_CHARS})
         if not cached:
             return None
-        for r in cached["response"].get("results", []):
-            if r.get("raw_content"):
-                return r["raw_content"][:MAX_RAW_CHARS]
+        response = cached["response"]
+        if response.get("success") and response.get("content"):
+            return response["content"][:MAX_RAW_CHARS]
         return None
 
     def close(self) -> None:

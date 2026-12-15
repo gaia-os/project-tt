@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 from evidence import Source, build_excerpt, collect_sources, normalise, quote_match
-from followup import FORBIDDEN_QUERY, clean_query, flagged_claims, template_queries, url_key
+from followup import (
+    AgentSearch,
+    FORBIDDEN_QUERY,
+    clean_query,
+    flagged_claims,
+    load_agent_search_config,
+    template_queries,
+    url_key,
+)
 from retrieval import EmbeddingRetriever, build_adaptive_excerpt
 from trl_scoring import (
     Constraint,
@@ -297,3 +307,199 @@ def test_mentions_technology_filters_off_topic_hits() -> None:
     # long alias lists must not raise the bar for the main name
     phrases, _ = name_terms("High-speed electric motor", ["high-speed permanent magnet motor-generator", "direct drive"])
     assert mentions_technology("The high speed electric generator and motor were tested", phrases)
+
+
+def test_agent_search_config_defaults_and_auth_env(monkeypatch) -> None:
+    monkeypatch.delenv("AGENT_SEARCH_URL", raising=False)
+    monkeypatch.delenv("AGENT_SEARCH_TOKEN", raising=False)
+    monkeypatch.delenv("AGENTSEARCH_TOKEN", raising=False)
+    assert load_agent_search_config() == ("http://127.0.0.1:3939", None)
+
+    monkeypatch.setenv("AGENT_SEARCH_URL", "localhost:3939/")
+    monkeypatch.setenv("AGENT_SEARCH_TOKEN", "secret")
+    assert load_agent_search_config() == ("http://localhost:3939", "secret")
+
+
+def test_agent_search_normalises_and_caches_results(tmp_path) -> None:
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Example source",
+                        "url": "https://example.org/source",
+                        "snippet": "short snippet",
+                        "content": "extracted full text",
+                        "engines": ["startpage"],
+                        "score": 0.9,
+                        "position": 1,
+                    }
+                ],
+                "meta": {"upstream_status": "ok"},
+            },
+        )
+
+    client = AgentSearch(
+        "http://agentsearch.test",
+        tmp_path,
+        token="secret",
+        logger=lambda _: None,
+        transport=httpx.MockTransport(handler),
+    )
+
+    expected = [
+        {
+            "url": "https://example.org/source",
+            "title": "Example source",
+            "content": "short snippet",
+            "raw_content": "extracted full text",
+        }
+    ]
+    assert client.search("shore refuelling nuclear reactor") == expected
+    assert client.search("shore refuelling nuclear reactor") == expected
+    assert len(requests) == 1
+    cache_files = list(tmp_path.glob("*.json"))
+    assert len(cache_files) == 1
+    assert "secret" not in cache_files[0].name
+    assert "secret" not in cache_files[0].read_text()
+    request = requests[0]
+    assert request.url.path == "/search"
+    assert request.url.params["q"] == "shore refuelling nuclear reactor"
+    assert request.url.params["count"] == "5"
+    assert request.url.params["fetch"] == "false"
+    assert request.headers["authorization"] == "Bearer secret"
+
+
+def test_agent_search_extract_uses_read_endpoint(tmp_path) -> None:
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "url": "https://example.org/source",
+                "success": True,
+                "content": "recovered text",
+                "strategy": "direct",
+                "chars": 14,
+            },
+        )
+
+    client = AgentSearch("http://agentsearch.test", tmp_path, logger=lambda _: None, transport=httpx.MockTransport(handler))
+
+    assert client.extract("https://example.org/source") == "recovered text"
+    assert len(requests) == 1
+    assert requests[0].url.path == "/read"
+    assert requests[0].url.params["url"] == "https://example.org/source"
+    assert requests[0].url.params["max_chars"] == "500000"
+
+
+def test_followup_text_prefers_direct_full_text_over_agent_extraction(monkeypatch, tmp_path) -> None:
+    import analyze_all_nodes as analysis
+
+    monkeypatch.setattr(analysis, "fetch_text", lambda *args, **kwargs: ("direct full text", "ok"))
+    run = analysis.NodeRun(
+        {"name": "Shore refuelling", "aliases": []},
+        [],
+        argparse.Namespace(output_dir=tmp_path, refresh=False),
+        None,
+        None,
+        {},
+        None,
+    )
+    text, status = run.text_for(Source(url="https://example.org/source"), raw_content="x" * 15_000)
+    assert (text, status) == ("direct full text", "ok")
+
+
+def test_followup_text_uses_agent_content_only_after_direct_failure(monkeypatch, tmp_path) -> None:
+    import analyze_all_nodes as analysis
+
+    class SearchStub:
+        def extract(self, url: str) -> str:
+            return "recovered " * 40
+
+    monkeypatch.setattr(analysis, "fetch_text", lambda *args, **kwargs: (None, "download_failed: test"))
+    run = analysis.NodeRun(
+        {"name": "Shore refuelling", "aliases": []},
+        [],
+        argparse.Namespace(output_dir=tmp_path, refresh=False),
+        None,
+        SearchStub(),
+        {},
+        None,
+    )
+    text, status = run.text_for(Source(url="https://example.org/source"), raw_content="x" * 400)
+    assert text == "x" * 400
+    assert status == "ok (agent-search result; direct: download_failed: test)"
+
+    text, status = run.text_for(Source(url="https://example.org/other"), raw_content="too short")
+    assert text == "recovered " * 40
+    assert status == "ok (agent-search read; direct: download_failed: test)"
+
+
+def test_agent_search_failed_read_is_not_cached(tmp_path) -> None:
+    responses = [
+        {"success": False, "content": None, "error": "temporary failure"},
+        {"success": True, "content": "recovered text", "error": None},
+    ]
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=responses[len(requests) - 1])
+
+    client = AgentSearch("http://agentsearch.test", tmp_path, logger=lambda _: None, transport=httpx.MockTransport(handler))
+
+    assert client.extract("https://example.org/source") is None
+    assert not list(tmp_path.glob("*.json"))
+    assert client.extract("https://example.org/source") == "recovered text"
+    assert len(requests) == 2
+
+
+def test_followup_uses_full_text_before_rejecting_inconclusive_hit(monkeypatch, tmp_path) -> None:
+    import analyze_all_nodes as analysis
+
+    class SearchStub:
+        def search(self, query: str) -> list[dict]:
+            return [
+                {
+                    "url": "https://example.org/relevant",
+                    "title": "Floating reactor operations",
+                    "content": "Operating experience and infrastructure.",
+                    "raw_content": "",
+                }
+            ]
+
+        def extract(self, url: str) -> None:
+            return None
+
+    direct_text = "This report describes shore refuelling operations for floating nuclear power plants."
+    monkeypatch.setattr(analysis, "fetch_text", lambda *args, **kwargs: (direct_text, "ok"))
+    run = analysis.NodeRun(
+        {"name": "Shore refuelling", "aliases": []},
+        [],
+        argparse.Namespace(output_dir=tmp_path, refresh=False),
+        None,
+        SearchStub(),
+        {},
+        None,
+    )
+    judged = []
+
+    def fake_judge(source, origin, raw_content=None, query=None, text_result=None):
+        judged.append((source, origin, query, text_result))
+
+    run.judge = fake_judge
+    query = {"query": "floating reactor operations"}
+    assert analysis.run_followup(run, [query]) == 1
+    assert query["new_sources"] == 1
+    assert query["off_topic"] == 0
+    assert len(judged) == 1
+    source, origin, judged_query, prepared_text = judged[0]
+    assert source.url == "https://example.org/relevant"
+    assert (origin, judged_query, prepared_text) == ("infact_followup", "floating reactor operations", (direct_text, "ok"))

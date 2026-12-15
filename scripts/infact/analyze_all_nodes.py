@@ -66,10 +66,10 @@ from followup import (
     MAX_QUERIES_PER_CLAIM,
     PROPOSE_SCHEMA,
     PROPOSE_SYSTEM,
-    Tavily,
+    AgentSearch,
     clean_query,
     flagged_claims,
-    load_tavily_key,
+    load_agent_search_config,
     mentions_technology,
     proposal_prompt,
     template_queries,
@@ -327,7 +327,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--think", action="store_true", help="let the model reason before answering (slower)")
     parser.add_argument(
         "--no-followup", action="store_true",
-        help="skip the Tavily follow-up search for flagged claims and Tavily download recovery",
+        help="skip the AgentSearch follow-up search for flagged claims and download recovery",
     )
     return parser.parse_args()
 
@@ -492,26 +492,35 @@ class NodeRun:
     """Shared state for judging the sources of one technology."""
 
     def __init__(self, details: dict, designs: list[dict], args: argparse.Namespace, client: httpx.Client,
-                 tavily: Tavily | None, cached: dict[str, dict], retriever: EmbeddingRetriever) -> None:
+                 search_client: AgentSearch | None, cached: dict[str, dict], retriever: EmbeddingRetriever) -> None:
         self.details, self.designs, self.args, self.client = details, designs, args, client
-        self.tavily, self.cached, self.retriever = tavily, cached, retriever
+        self.search_client, self.cached, self.retriever = search_client, cached, retriever
         self.phrases, self.words = name_terms(details["name"], details.get("aliases") or [])
         self.cache_dir = args.output_dir / "docs" / slug_for(details["name"])
         self.entries: list[dict] = []
         self.judgements: list[SourceJudgement] = []
 
     def text_for(self, source: Source, raw_content: str | None = None) -> tuple[str | None, str]:
-        if raw_content and len(raw_content) >= MIN_TEXT_CHARS:
-            return raw_content, "ok (tavily)"
         text, status = fetch_text(source.url, self.cache_dir, self.args.refresh)
-        if text is None and self.tavily is not None:
-            recovered = self.tavily.extract(source.url)
+        if text is not None:
+            return text, status
+        if raw_content and len(raw_content) >= MIN_TEXT_CHARS:
+            return raw_content, f"ok (agent-search result; direct: {status})"
+        if self.search_client is not None:
+            recovered = self.search_client.extract(source.url)
             if recovered and len(recovered) >= MIN_TEXT_CHARS:
-                return recovered, f"ok (tavily extract; direct: {status})"
+                return recovered, f"ok (agent-search read; direct: {status})"
         return text, status
 
-    def judge(self, source: Source, origin: str, raw_content: str | None = None, query: str | None = None) -> None:
-        text, dl_status = self.text_for(source, raw_content)
+    def judge(
+        self,
+        source: Source,
+        origin: str,
+        raw_content: str | None = None,
+        query: str | None = None,
+        text_result: tuple[str | None, str] | None = None,
+    ) -> None:
+        text, dl_status = text_result if text_result is not None else self.text_for(source, raw_content)
         check_quotes(source, text)
         excerpt, excerpt_method = None, None
         if text:
@@ -594,7 +603,7 @@ def run_followup(run: NodeRun, queries: list[dict]) -> int:
     seen_titles = {title_key(e["title"]) for e in run.entries if len(title_key(e.get("title") or "")) >= 20}
     added = 0
     for q in queries:
-        results = run.tavily.search(q["query"])
+        results = run.search_client.search(q["query"])
         q.update(results=len(results), new_sources=0, duplicates=0, off_topic=0)
         for r in results:
             if added >= MAX_NEW_SOURCES_PER_NODE:
@@ -605,11 +614,15 @@ def run_followup(run: NodeRun, queries: list[dict]) -> int:
                 continue
             seen_urls.add(key)
             seen_titles.add(tkey)
-            if not mentions_technology(f"{r['title']}\n{r['content']}\n{r['raw_content']}", run.phrases):
-                q["off_topic"] += 1
-                continue
+            filter_text = f"{r['title']}\n{r['content']}\n{r['raw_content']}"
             source = Source(url=r["url"], title=r["title"], notes=[SourceNote("followup", f"found by search: {q['query']}")])
-            run.judge(source, origin="infact_followup", raw_content=r["raw_content"], query=q["query"])
+            text_result = None
+            if not mentions_technology(filter_text, run.phrases):
+                text_result = run.text_for(source, r["raw_content"])
+                if not (text_result[0] and mentions_technology(text_result[0], run.phrases)):
+                    q["off_topic"] += 1
+                    continue
+            run.judge(source, origin="infact_followup", raw_content=r["raw_content"], query=q["query"], text_result=text_result)
             q["new_sources"] += 1
             added += 1
     return added
@@ -617,7 +630,7 @@ def run_followup(run: NodeRun, queries: list[dict]) -> int:
 
 def analyse_node(
     details: dict, reactors: dict[str, dict], args: argparse.Namespace, client: httpx.Client,
-    tavily: Tavily | None, retriever: EmbeddingRetriever, detail_path: Path,
+    search_client: AgentSearch | None, retriever: EmbeddingRetriever, detail_path: Path,
 ) -> dict:
     deployment = details["deployment"]
     claims = {"technology": deployment.get("trl_family"), "application": deployment["trl_band"]}
@@ -629,7 +642,7 @@ def analyse_node(
     designs = reactor_context(details, reactors)
     status = design_status([d["status"] for d in designs])
     cached, proposals = ({}, {}) if args.refresh else load_cache(detail_path, args.model, args.embed_model, args.think)
-    run = NodeRun(details, designs, args, client, tavily, cached, retriever)
+    run = NodeRun(details, designs, args, client, search_client, cached, retriever)
 
     log(
         f"    design status: {status.category or 'unknown'}"
@@ -641,7 +654,7 @@ def analyse_node(
     scored = score(run.judgements, status, bands)
 
     followup = None
-    if tavily is not None:
+    if search_client is not None:
         queries = plan_followup(run, scored["results"], proposals)
         if queries:
             log(f"    follow-up: {len(queries)} queries for {', '.join(flagged_claims(scored['results']))}")
@@ -781,7 +794,7 @@ def process_node_task(
     endpoint_index: int,
     endpoint: OllamaEndpoint,
     client: httpx.Client,
-    tavily: Tavily | None,
+    search_client: AgentSearch | None,
     retriever: EmbeddingRetriever,
 ) -> tuple[str, dict]:
     index, total, details, detail_path = task
@@ -796,7 +809,7 @@ def process_node_task(
     rel_path = detail_path.relative_to(REPO_ROOT) if detail_path.is_relative_to(REPO_ROOT) else detail_path
     row = {"node_label": label, "detail_path": str(rel_path)}
     try:
-        detail = analyse_node(details, reactors, args, client, tavily, retriever, detail_path)
+        detail = analyse_node(details, reactors, args, client, search_client, retriever, detail_path)
     except (httpx.HTTPError, RuntimeError, KeyError, ValueError) as exc:
         row["status"] = f"error: {exc}"
         log(f"    error: {exc}")
@@ -819,11 +832,15 @@ def endpoint_worker(
     reactors: dict[str, dict],
     tasks: queue.Queue,
     results: queue.Queue,
-    tavily_key: str | None,
+    agent_search_config: tuple[str, str | None] | None,
     worker_stats: list[dict],
 ) -> None:
     local_args = worker_args(args, endpoint)
-    tavily = Tavily(tavily_key, args.output_dir / "tavily-cache", logger=log) if tavily_key and not args.no_followup else None
+    search_client = (
+        AgentSearch(agent_search_config[0], args.output_dir / "agent-search-cache", token=agent_search_config[1], logger=log)
+        if agent_search_config and not args.no_followup
+        else None
+    )
     try:
         with httpx.Client(base_url=endpoint.url, timeout=httpx.Timeout(LLM_TIMEOUT_SECONDS)) as client:
             retriever = EmbeddingRetriever(client, endpoint.embed_model, args.output_dir / "embedding-cache")
@@ -832,15 +849,15 @@ def endpoint_worker(
                 try:
                     if task is None:
                         return
-                    results.put(("node", process_node_task(task, local_args, reactors, endpoint_index, endpoint, client, tavily, retriever)))
+                    results.put(("node", process_node_task(task, local_args, reactors, endpoint_index, endpoint, client, search_client, retriever)))
                 finally:
                     tasks.task_done()
     except Exception as exc:
         results.put(("fatal", f"worker {endpoint_index + 1} at {endpoint.url} failed: {type(exc).__name__}: {exc}"))
     finally:
-        if tavily is not None:
-            worker_stats[endpoint_index] = {"calls": tavily.calls, "failures": tavily.failures}
-            tavily.close()
+        if search_client is not None:
+            worker_stats[endpoint_index] = {"calls": search_client.calls, "failures": search_client.failures}
+            search_client.close()
 
 
 def main() -> None:
@@ -872,11 +889,13 @@ def main() -> None:
     print(f"Using {len(endpoints)} Ollama endpoint(s): " + ", ".join(f"{e.url} ({e.model})" for e in endpoints))
     print(f"Output directory: {args.output_dir}; {len(pending)} node(s) to analyse, {len(technologies) - len(pending)} skipped")
 
-    tavily_key = None
+    agent_search_config = None
     if not args.no_followup:
-        tavily_key = load_tavily_key()
-        if not tavily_key:
-            print("! no TAVILY_API_KEY found: follow-up search and download recovery disabled")
+        agent_search_config = load_agent_search_config()
+        if agent_search_config:
+            print(f"AgentSearch: {agent_search_config[0]}")
+        else:
+            print("! no AGENT_SEARCH_URL configured: follow-up search and download recovery disabled")
 
     if pending:
         tasks: queue.Queue = queue.Queue()
@@ -890,7 +909,7 @@ def main() -> None:
         threads = [
             threading.Thread(
                 target=endpoint_worker,
-                args=(index, endpoint, args, reactors, tasks, results, tavily_key, worker_stats),
+                args=(index, endpoint, args, reactors, tasks, results, agent_search_config, worker_stats),
                 name=f"ollama-worker-{index + 1}",
                 daemon=True,
             )
@@ -913,8 +932,8 @@ def main() -> None:
             thread.join()
         calls = sum(stats.get("calls", 0) for stats in worker_stats)
         failures = sum(stats.get("failures", 0) for stats in worker_stats)
-        if tavily_key:
-            print(f"\nTavily: {calls} new API calls (rest cached), {failures} failed")
+        if agent_search_config:
+            print(f"\nAgentSearch: {calls} new API calls (rest cached), {failures} failed")
 
     print(f"\nresults written to {csv_path}")
 

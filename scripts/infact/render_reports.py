@@ -22,7 +22,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from trl_scoring import parse_band
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_DETAILS_DIR = REPO_ROOT / "outputs" / "infact-v2-1" / "node-infact-details"
+# DEFAULT_DETAILS_DIR = REPO_ROOT / "outputs" / "infact-v2-1" / "node-infact-details"
+DEFAULT_DETAILS_DIR = REPO_ROOT / "outputs" / "infact-agentsearch-pilot" / "node-infact-details"
 
 V2_TEMPLATE = """
 <!DOCTYPE html>

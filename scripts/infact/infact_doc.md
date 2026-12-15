@@ -97,9 +97,9 @@ system (one design already in operation).
 6. **Flags** per claim: `insufficient_evidence` (< 2 constraining items, interval
    wider than 0.6, or 80% range spanning >= 5 levels), `claim_disputed`
    (P(claim) < 0.2 and below its prior), `no_claim`.
-7. **Follow-up search** (`followup.py`, Tavily; skip with `--no-followup`): for
-   every claim flagged `insufficient_evidence` or `claim_disputed`, one round of
-   at most 3 queries — 2 neutral templates (achieved maturity / stated
+7. **Follow-up search** (`followup.py`, AgentSearch; skip with `--no-followup`):
+   for every claim flagged `insufficient_evidence` or `claim_disputed`, one round
+   of at most 3 queries — 2 neutral templates (achieved maturity / stated
    limitations, with "nuclear reactor" context for ambiguous names) and 1
    model-proposed query from the gaps and limitations found so far. Queries
    containing "TRL", "readiness level" or a TRL range are rejected. Hits that
@@ -107,13 +107,16 @@ system (one design already in operation).
    not name the technology are skipped; the rest (max 12 per node) are judged
    exactly like the original sources (`origin: infact_followup`), then the node
    is re-scored. The JSON keeps the queries and the results before follow-up.
-   Tavily `/extract` also recovers the text of deep-research sources whose
-   direct download failed (bot blocking, JavaScript pages). Raw Tavily text is
-   kept up to 500k characters so the adaptive retriever, rather than the older
-   60k transport cap, decides how much evidence can be used.
-   Key: `$TAVILY_API_KEY`, else `TAVILY_API_KEY` from `$INFACT_TAVILY_ENV`
-   (default `~/Documents/smr-info-extraction/.env_local`). Responses are cached
-   in `<output-dir>/tavily-cache/`; the run prints the number of new API calls.
+   Search uses titles and snippets for the initial topicality filter, falling
+   back to the directly downloaded full text before rejecting an inconclusive
+   hit; it does not ask AgentSearch to extract every hit. `/read` recovers the
+   text of sources whose direct download failed (bot blocking, JavaScript
+   pages). Direct download is preferred because it preserves long documents;
+   AgentSearch-extracted text is a fallback and many deployments cap it near
+   15k characters.
+   Service: `$AGENT_SEARCH_URL` (default `http://127.0.0.1:3939`), with optional
+   bearer token `$AGENT_SEARCH_TOKEN`. Responses are cached in
+   `<output-dir>/agent-search-cache/`; the run prints the number of new API calls.
 
 ## Output
 

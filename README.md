@@ -385,7 +385,7 @@ Runtime data is stored in MongoDB — in the current reference deployment, the s
 
 #### InFact generation and ingestion
 
-The current InFact v2 generator re-judges the deep-research technology and application TRL claims. It requires Python/`uv` and one or more reachable Ollama endpoints; Tavily follow-up search is optional. `scripts/infact/.env` can define `OLLAMA_HOSTS`, `OLLAMA_PORTS`, `OLLAMA_MODEL`/`OLLAMA_MODELS`, `OLLAMA_EMBEDDING_MODEL` and `OUTPUT_DIR`; multiple host/port pairs run node analyses in parallel, with one worker per endpoint. See `scripts/infact/infact_doc.md` for configuration details and the evidence and scoring semantics:
+The current InFact v2 generator re-judges the deep-research technology and application TRL claims. It requires Python/`uv` and one or more reachable Ollama endpoints; AgentSearch follow-up search is optional and defaults to `http://127.0.0.1:3939`. `scripts/infact/.env` can define `OLLAMA_HOSTS`, `OLLAMA_PORTS`, `OLLAMA_MODEL`/`OLLAMA_MODELS`, `OLLAMA_EMBEDDING_MODEL`, `AGENT_SEARCH_URL`/`AGENT_SEARCH_TOKEN` and `OUTPUT_DIR`; multiple host/port pairs run node analyses in parallel, with one worker per endpoint. See `scripts/infact/infact_doc.md` for configuration details and the evidence and scoring semantics:
 
 ```bash
 uv run python -u scripts/infact/analyze_all_nodes.py --db merged

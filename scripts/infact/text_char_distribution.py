@@ -30,7 +30,7 @@ BINS = [
 # 12k is the current excerpt budget; 500k chars is roughly a 125k-token prompt at 4 chars/token.
 BUDGETS = (12_000, 24_000, 48_000, 60_000, 96_000, 200_000, 400_000, 500_000)
 APPROX_CHARS_PER_TOKEN = 4.0
-TAVILY_RAW_CHAR_CAP = 60_000
+PROVIDER_CAPS = ((60_000, "ok (tavily"), (15_000, "ok (agent-search"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -57,10 +57,10 @@ def percentile(values: list[int], percent: float) -> float:
 
 
 def load_text_chars(details_dir: Path) -> tuple[list[int], int, int, list[str]]:
-    """Return positive text lengths, zero-length and Tavily-capped counts, and warnings."""
+    """Return positive text lengths, zero-length and provider-capped counts, and warnings."""
     values: list[int] = []
     zero_length = 0
-    tavily_capped = 0
+    provider_capped = 0
     warnings: list[str] = []
 
     for path in sorted(details_dir.glob("*.json")):
@@ -77,20 +77,20 @@ def load_text_chars(details_dir: Path) -> tuple[list[int], int, int, list[str]]:
             if raw > 0:
                 values.append(raw)
                 status = entry.get("download_status") or ""
-                if raw == TAVILY_RAW_CHAR_CAP and status.startswith("ok (tavily"):
-                    tavily_capped += 1
+                if any(raw == cap and status.startswith(prefix) for cap, prefix in PROVIDER_CAPS):
+                    provider_capped += 1
             else:
                 zero_length += 1
 
-    return values, zero_length, tavily_capped, warnings
+    return values, zero_length, provider_capped, warnings
 
 
-def print_summary(values: list[int], zero_length: int, tavily_capped: int, file_count: int) -> None:
+def print_summary(values: list[int], zero_length: int, provider_capped: int, file_count: int) -> None:
     print(f"json files scanned: {file_count}")
     print(f"text_chars entries with text: {len(values)}")
     print(f"empty/failed text entries excluded: {zero_length}")
-    print(f"entries at the {TAVILY_RAW_CHAR_CAP:,}-char Tavily cap: {tavily_capped}")
-    if tavily_capped:
+    print(f"entries at a search-provider extraction cap: {provider_capped}")
+    if provider_capped:
         print("  note: capped entries are right-censored; their original documents may have been longer")
     print()
     print("percentiles (characters of extracted source text):")
@@ -127,7 +127,7 @@ def print_budget_coverage(values: list[int]) -> None:
         print(f"  {budget:>10,} {approx_tokens:>9,.0f} {fitting:>16} {fitting / len(values):>8.1%}")
 
 
-def write_histogram(values: list[int], output_path: Path, tavily_capped: int) -> None:
+def write_histogram(values: list[int], output_path: Path, provider_capped: int) -> None:
     if output_path.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
         raise SystemExit(f"Histogram output must end in .png, .jpg or .jpeg: {output_path}")
 
@@ -158,7 +158,8 @@ def write_histogram(values: list[int], output_path: Path, tavily_capped: int) ->
     references = [
         (median(values), "median", "#111827"),
         (12_000, "current excerpt budget", "#dc2626"),
-        (TAVILY_RAW_CHAR_CAP, "Tavily raw-content cap", "#f97316"),
+        (15_000, "AgentSearch extraction cap", "#f97316"),
+        (60_000, "legacy Tavily raw-content cap", "#eab308"),
         (500_000, "~125k-token prompt", "#16a34a"),
     ]
     for value, label, color in references:
@@ -166,11 +167,11 @@ def write_histogram(values: list[int], output_path: Path, tavily_capped: int) ->
             ax.axvline(value, color=color, linestyle="--", linewidth=1.2, alpha=0.85, label=label)
     ax.legend(loc="upper right")
 
-    if tavily_capped:
+    if provider_capped:
         ax.text(
             0.99,
             0.73,
-            f"{tavily_capped} entries hit the Tavily cap;\ntheir full documents may be longer",
+            f"{provider_capped} entries hit a provider extraction cap;\ntheir full documents may be longer",
             transform=ax.transAxes,
             ha="right",
             va="top",
@@ -188,17 +189,17 @@ def main() -> None:
     if not args.details_dir.exists():
         raise SystemExit(f"{args.details_dir} not found")
 
-    values, zero_length, tavily_capped, warnings = load_text_chars(args.details_dir)
+    values, zero_length, provider_capped, warnings = load_text_chars(args.details_dir)
     if not values:
         raise SystemExit(f"No positive text_chars entries found in {args.details_dir}")
 
     file_count = len(list(args.details_dir.glob("*.json")))
-    print_summary(values, zero_length, tavily_capped, file_count)
+    print_summary(values, zero_length, provider_capped, file_count)
     print_histogram(values, max(1, args.bar_width))
     print_budget_coverage(values)
 
     histogram_output = args.histogram_output or args.details_dir.parent / "text-char-distribution.png"
-    write_histogram(values, histogram_output, tavily_capped)
+    write_histogram(values, histogram_output, provider_capped)
     print(f"\nhistogram written to {histogram_output}")
 
     if warnings:
