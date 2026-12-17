@@ -437,6 +437,12 @@ The project uses automated code quality tools:
 
 The production deployment is the Docker Compose stack in `kg/`: Next.js app, MongoDB, Neo4j, Ollama, and kg-service on one internal network. See `kg/README.md` for the complete stack documentation.
 
+Detailed deployment runbooks:
+
+- [Customer-facing deployment roadmap](docs/deployment-roadmap-simple.md)
+- [FH server with external access via Cloudflare Tunnel or ngrok](docs/deployment-fh-server-external-access.md)
+- [Customer on-premise installation](docs/deployment-customer-onprem.md)
+
 First deployment on the server:
 
 ```bash
